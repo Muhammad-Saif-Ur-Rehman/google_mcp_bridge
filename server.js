@@ -5,76 +5,182 @@ const app = express();
 app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
+// 1. CORS headers required by Gemini web & desktop app
+app.use((req, res, next) => {
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD");
+    res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version");
+    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate");
+    if (req.method === "OPTIONS") return res.status(204).end();
+    next();
+});
+
 const STITCH_URL = "https://googleapis.com";
 const STITCH_API_KEY = process.env.STITCH_API_KEY;
 const OAUTH_CLIENT_ID = process.env.OAUTH_CLIENT_ID;
 const OAUTH_CLIENT_SECRET = process.env.OAUTH_CLIENT_SECRET;
 
-const authCodes = new Map();
-const accessTokens = new Set();
+const getBaseUrl = (req) =>
+    `${req.headers["x-forwarded-proto"] || "https"}://${req.get("host")}`;
 
-const getBaseUrl = (req) => `${req.headers["x-forwarded-proto"] || req.protocol}://${req.get("host")}`;
+// Stateless HMAC tokens
+const signPayload = (obj) => {
+    const data = Buffer.from(JSON.stringify(obj)).toString("base64url");
+    const sig = crypto
+        .createHmac("sha256", OAUTH_CLIENT_SECRET || "fallback-secret")
+        .update(data)
+        .digest("base64url");
+    return `${data}.${sig}`;
+};
 
-// 1. OAuth Protected Resource & Authorization Server Metadata (RFC 9728 / RFC 8414)
-app.get("/.well-known/oauth-protected-resource", (req, res) => {
+const verifyPayload = (token) => {
+    if (!token || !token.includes(".")) return null;
+    const [data, sig] = token.split(".");
+    const expected = crypto
+        .createHmac("sha256", OAUTH_CLIENT_SECRET || "fallback-secret")
+        .update(data)
+        .digest("base64url");
+    if (sig !== expected) return null;
+    try {
+        const parsed = JSON.parse(Buffer.from(data, "base64url").toString("utf8"));
+        if (parsed.exp && Date.now() > parsed.exp) return null;
+        return parsed;
+    } catch {
+        return null;
+    }
+};
+
+// Health checks
+app.get("/", (req, res) => res.status(200).send("Stitch MCP Bridge is running"));
+app.get("/health", (req, res) => res.status(200).json({ status: "ok" }));
+
+// 2. OAuth Protected Resource Metadata (both root and /mcp subpath per RFC 9728)
+const protectedResourceHandler = (req, res) => {
     const base = getBaseUrl(req);
     res.json({
         resource: `${base}/mcp`,
         authorization_servers: [base],
+        scopes_supported: ["mcp"],
     });
-});
+};
+app.get("/.well-known/oauth-protected-resource", protectedResourceHandler);
+app.get("/.well-known/oauth-protected-resource/mcp", protectedResourceHandler);
 
+// 3. OAuth Authorization Server Metadata (RFC 8414)
 app.get("/.well-known/oauth-authorization-server", (req, res) => {
     const base = getBaseUrl(req);
     res.json({
         issuer: base,
         authorization_endpoint: `${base}/authorize`,
         token_endpoint: `${base}/token`,
+        registration_endpoint: `${base}/register`,
         response_types_supported: ["code"],
-        grant_types_supported: ["authorization_code"],
+        grant_types_supported: ["authorization_code", "refresh_token"],
         code_challenge_methods_supported: ["S256", "plain"],
-        token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic"],
+        token_endpoint_auth_methods_supported: ["client_secret_post", "client_secret_basic", "none"],
+        scopes_supported: ["mcp"],
     });
 });
 
-// 2. OAuth Authorization Endpoint (Auto-approves for your personal client)
+// Optional Dynamic Client Registration fallback
+app.post("/register", (req, res) => {
+    res.status(201).json({
+        client_id: OAUTH_CLIENT_ID,
+        client_secret: OAUTH_CLIENT_SECRET,
+        redirect_uris: req.body?.redirect_uris || [],
+    });
+});
+
+// 4. OAuth Authorization Endpoint
 app.get("/authorize", (req, res) => {
-    const { client_id, redirect_uri, state } = req.query;
-    if (client_id !== OAUTH_CLIENT_ID) {
+    const { client_id, redirect_uri, state, code_challenge, code_challenge_method } = req.query;
+    console.log("[OAUTH] /authorize hit:", { client_id, redirect_uri });
+
+    if (OAUTH_CLIENT_ID && client_id !== OAUTH_CLIENT_ID) {
+        console.error("[OAUTH] client_id mismatch:", client_id, "expected:", OAUTH_CLIENT_ID);
         return res.status(400).send("Invalid client_id");
     }
-    const code = crypto.randomBytes(16).toString("hex");
-    authCodes.set(code, true);
+    if (!redirect_uri) {
+        return res.status(400).send("Missing redirect_uri");
+    }
+
+    const code = signPayload({
+        type: "code",
+        code_challenge: code_challenge || null,
+        code_challenge_method: code_challenge_method || null,
+        exp: Date.now() + 10 * 60 * 1000,
+    });
 
     const redirect = new URL(redirect_uri);
     redirect.searchParams.set("code", code);
     if (state) redirect.searchParams.set("state", state);
-    res.redirect(redirect.toString());
+    res.redirect(302, redirect.toString());
 });
 
-// 3. OAuth Token Endpoint
+// 5. OAuth Token Endpoint (supports Basic Auth, Form Body, and PKCE)
 app.post("/token", (req, res) => {
-    const { code } = req.body;
-    if (!authCodes.has(code)) {
+    console.log("[OAUTH] /token hit");
+    const { code, code_verifier, grant_type, refresh_token } = req.body;
+
+    // Handle refresh_token if Gemini refreshes later
+    if (grant_type === "refresh_token" && refresh_token) {
+        const ref = verifyPayload(refresh_token);
+        if (!ref || ref.type !== "refresh") {
+            return res.status(400).json({ error: "invalid_grant" });
+        }
+        const newAccess = signPayload({ type: "access", exp: Date.now() + 30 * 24 * 60 * 60 * 1000 });
+        return res.json({
+            access_token: newAccess,
+            token_type: "Bearer",
+            expires_in: 2592000,
+            scope: "mcp",
+        });
+    }
+
+    const decoded = verifyPayload(code);
+    if (!decoded || decoded.type !== "code") {
+        console.error("[OAUTH] Invalid or expired code");
         return res.status(400).json({ error: "invalid_grant" });
     }
-    authCodes.delete(code);
-    const token = crypto.randomBytes(24).toString("hex");
-    accessTokens.add(token);
+
+    // Verify PKCE S256 if Gemini sent a code_challenge
+    if (decoded.code_challenge && code_verifier) {
+        const hash =
+            decoded.code_challenge_method === "S256"
+                ? crypto.createHash("sha256").update(code_verifier).digest("base64url")
+                : code_verifier;
+        if (hash !== decoded.code_challenge) {
+            console.error("[OAUTH] PKCE verification failed");
+            return res.status(400).json({ error: "invalid_grant", error_description: "PKCE mismatch" });
+        }
+    }
+
+    const accessToken = signPayload({
+        type: "access",
+        exp: Date.now() + 30 * 24 * 60 * 60 * 1000,
+    });
+    const newRefreshToken = signPayload({
+        type: "refresh",
+        exp: Date.now() + 90 * 24 * 60 * 60 * 1000,
+    });
+
     res.json({
-        access_token: token,
+        access_token: accessToken,
+        refresh_token: newRefreshToken,
         token_type: "Bearer",
-        expires_in: 86400,
+        expires_in: 2592000,
+        scope: "mcp",
     });
 });
 
-// 4. Streamable HTTP MCP Proxy Endpoint
+// 6. Streamable HTTP MCP Proxy Endpoint
 app.all("/mcp", async (req, res) => {
     const base = getBaseUrl(req);
     const auth = req.headers.authorization || "";
     const token = auth.replace(/^Bearer\s+/i, "");
+    const verified = verifyPayload(token);
 
-    if (!accessTokens.has(token)) {
+    if (!verified || verified.type !== "access") {
         res.setHeader(
             "WWW-Authenticate",
             `Bearer resource_metadata="${base}/.well-known/oauth-protected-resource"`
@@ -82,8 +188,8 @@ app.all("/mcp", async (req, res) => {
         return res.status(401).json({ error: "Unauthorized" });
     }
 
-    if (req.method === "GET") {
-        return res.status(405).send("SSE stream not needed for stateless proxy");
+    if (req.method === "GET" || req.method === "HEAD") {
+        return res.status(405).send("SSE stream not supported");
     }
 
     try {
@@ -91,7 +197,7 @@ app.all("/mcp", async (req, res) => {
             method: "POST",
             headers: {
                 "Content-Type": "application/json",
-                "Accept": "application/json, text/event-stream",
+                Accept: "application/json, text/event-stream",
                 "X-Goog-Api-Key": STITCH_API_KEY,
             },
             body: JSON.stringify(req.body),
@@ -106,5 +212,5 @@ app.all("/mcp", async (req, res) => {
     }
 });
 
-const PORT = process.env.PORT || 8080;
-app.listen(PORT, () => console.log(`Stitch MCP Bridge listening on ${PORT}`));
+const PORT = process.env.PORT || 10000;
+app.listen(PORT, "0.0.0.0", () => console.log(`Stitch MCP Bridge listening on ${PORT}`));
