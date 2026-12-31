@@ -8,13 +8,14 @@ app.use(express.urlencoded({ extended: true }));
 // 1. CORS headers required by Gemini web & desktop app
 app.use((req, res, next) => {
     res.setHeader("Access-Control-Allow-Origin", "*");
-    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS, HEAD, DELETE");
     res.setHeader("Access-Control-Allow-Headers", "Content-Type, Authorization, Mcp-Session-Id, MCP-Protocol-Version");
     res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, WWW-Authenticate");
     if (req.method === "OPTIONS") return res.status(204).end();
     next();
 });
 
+// CRITICAL FIX: Must be the full Stitch MCP URL
 const STITCH_URL = "https://googleapis.com";
 const STITCH_API_KEY = process.env.STITCH_API_KEY;
 const OAUTH_CLIENT_ID = process.env.OAUTH_CLIENT_ID;
@@ -23,7 +24,6 @@ const OAUTH_CLIENT_SECRET = process.env.OAUTH_CLIENT_SECRET;
 const getBaseUrl = (req) =>
     `${req.headers["x-forwarded-proto"] || "https"}://${req.get("host")}`;
 
-// Stateless HMAC tokens
 const signPayload = (obj) => {
     const data = Buffer.from(JSON.stringify(obj)).toString("base64url");
     const sig = crypto
@@ -50,11 +50,10 @@ const verifyPayload = (token) => {
     }
 };
 
-// Health checks
 app.get("/", (req, res) => res.status(200).send("Stitch MCP Bridge is running"));
-app.get("/health", (req, res) => res.status(200).json({ status: "ok" }));
+app.get("/health", (req, res) => res.status(200).json({ status: "ok", hasStitchKey: !!STITCH_API_KEY }));
 
-// 2. OAuth Protected Resource Metadata (both root and /mcp subpath per RFC 9728)
+// 2. OAuth Protected Resource Metadata
 const protectedResourceHandler = (req, res) => {
     const base = getBaseUrl(req);
     res.json({
@@ -66,7 +65,7 @@ const protectedResourceHandler = (req, res) => {
 app.get("/.well-known/oauth-protected-resource", protectedResourceHandler);
 app.get("/.well-known/oauth-protected-resource/mcp", protectedResourceHandler);
 
-// 3. OAuth Authorization Server Metadata (RFC 8414)
+// 3. OAuth Authorization Server Metadata
 app.get("/.well-known/oauth-authorization-server", (req, res) => {
     const base = getBaseUrl(req);
     res.json({
@@ -82,7 +81,6 @@ app.get("/.well-known/oauth-authorization-server", (req, res) => {
     });
 });
 
-// Optional Dynamic Client Registration fallback
 app.post("/register", (req, res) => {
     res.status(201).json({
         client_id: OAUTH_CLIENT_ID,
@@ -94,10 +92,7 @@ app.post("/register", (req, res) => {
 // 4. OAuth Authorization Endpoint
 app.get("/authorize", (req, res) => {
     const { client_id, redirect_uri, state, code_challenge, code_challenge_method } = req.query;
-    console.log("[OAUTH] /authorize hit:", { client_id, redirect_uri });
-
     if (OAUTH_CLIENT_ID && client_id !== OAUTH_CLIENT_ID) {
-        console.error("[OAUTH] client_id mismatch:", client_id, "expected:", OAUTH_CLIENT_ID);
         return res.status(400).send("Invalid client_id");
     }
     if (!redirect_uri) {
@@ -117,12 +112,10 @@ app.get("/authorize", (req, res) => {
     res.redirect(302, redirect.toString());
 });
 
-// 5. OAuth Token Endpoint (supports Basic Auth, Form Body, and PKCE)
+// 5. OAuth Token Endpoint
 app.post("/token", (req, res) => {
-    console.log("[OAUTH] /token hit");
     const { code, code_verifier, grant_type, refresh_token } = req.body;
 
-    // Handle refresh_token if Gemini refreshes later
     if (grant_type === "refresh_token" && refresh_token) {
         const ref = verifyPayload(refresh_token);
         if (!ref || ref.type !== "refresh") {
@@ -139,18 +132,15 @@ app.post("/token", (req, res) => {
 
     const decoded = verifyPayload(code);
     if (!decoded || decoded.type !== "code") {
-        console.error("[OAUTH] Invalid or expired code");
         return res.status(400).json({ error: "invalid_grant" });
     }
 
-    // Verify PKCE S256 if Gemini sent a code_challenge
     if (decoded.code_challenge && code_verifier) {
         const hash =
             decoded.code_challenge_method === "S256"
                 ? crypto.createHash("sha256").update(code_verifier).digest("base64url")
                 : code_verifier;
         if (hash !== decoded.code_challenge) {
-            console.error("[OAUTH] PKCE verification failed");
             return res.status(400).json({ error: "invalid_grant", error_description: "PKCE mismatch" });
         }
     }
@@ -192,22 +182,50 @@ app.all("/mcp", async (req, res) => {
         return res.status(405).send("SSE stream not supported");
     }
 
+    if (req.method === "DELETE") {
+        return res.status(200).end();
+    }
+
+    // Handle JSON-RPC notifications (like notifications/initialized) cleanly
+    if (req.body && req.body.id === undefined) {
+        console.log("[MCP] Notification received:", req.body.method);
+        return res.status(202).end();
+    }
+
+    console.log("[MCP] Forwarding method:", req.body?.method);
+
     try {
+        const headers = {
+            "Content-Type": "application/json",
+            Accept: "application/json, text/event-stream",
+            "X-Goog-Api-Key": STITCH_API_KEY,
+        };
+        if (req.headers["mcp-session-id"]) {
+            headers["Mcp-Session-Id"] = req.headers["mcp-session-id"];
+        }
+
         const upstream = await fetch(STITCH_URL, {
             method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-                Accept: "application/json, text/event-stream",
-                "X-Goog-Api-Key": STITCH_API_KEY,
-            },
+            headers,
             body: JSON.stringify(req.body),
         });
 
+        const sessionId = upstream.headers.get("mcp-session-id");
+        if (sessionId) {
+            res.setHeader("Mcp-Session-Id", sessionId);
+        }
+
         const contentType = upstream.headers.get("content-type") || "application/json";
-        res.status(upstream.status).setHeader("Content-Type", contentType);
         const text = await upstream.text();
-        res.send(text);
+
+        console.log("[MCP] Upstream status:", upstream.status, "content-type:", contentType);
+        if (!upstream.ok) {
+            console.error("[MCP] Upstream error body:", text);
+        }
+
+        res.status(upstream.status).setHeader("Content-Type", contentType).send(text);
     } catch (err) {
+        console.error("[MCP] Fetch failed:", err);
         res.status(502).json({ error: "Upstream Stitch MCP error", details: err.message });
     }
 });
